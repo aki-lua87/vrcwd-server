@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `unique_api_keys_api_key` ON `api_keys` (`api_key`);

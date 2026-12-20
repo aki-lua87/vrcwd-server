@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { v2Routes } from "./v2/routes";
+import { v3Routes } from "./v3/routes";
 
 type Bindings = {
   DB: D1Database;
@@ -18,6 +19,7 @@ app.use("*", cors({
 }))
 
 app.route("/v2", v2Routes)
+app.route("/v3", v3Routes)
 
 app.get('/', (c) => {
   return c.text('Hello Hono!')

@@ -29,3 +29,13 @@ migrations_dir = "drizzle/migrations"
 # wrangler.toml (wrangler v3.88.0^)
 [observability.logs]
 enabled = true
+
+# 開発版（Worker名は backend-dev）。デプロイ: pnpm wrangler deploy --env dev src/index.ts
+[env.dev.vars]
+FIREBASE_PROJECT_ID = "v4ds-f0a70"
+
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "vrc-history-database-dev"
+database_id = "dd7c78bf-2af8-4a94-89ab-c5b30ee61152"
+migrations_dir = "drizzle/migrations"
