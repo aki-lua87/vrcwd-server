@@ -7,7 +7,7 @@ import { firebaseAuth, getAuthenticatedUser } from "../auth";
 import { createDbWithRetry, withRetry } from "../db-utils";
 import { formatFolderId, parseFolderId } from "../utils";
 import { ensureWorldInfoUpdated, fetchVRChatWorldInfo } from "../worlds";
-import { addFolderItem, createFolder, findOwnedFolder, listFolderItems, listFolders } from "../folders";
+import { addFolderItem, createFolder, deleteFolderItem, findOwnedFolder, listFolderItems, listFolders, updateFolder, updateFolderItem } from "../folders";
 
 type Bindings = {
   DB: D1Database;
@@ -299,51 +299,15 @@ v2Routes.put("/folders/:folder_id", firebaseAuth(), async (c) => {
   const db = createDbWithRetry(c.env.DB, { user_folders });
 
   try {
-    const existingFolder = await db
-      .select()
-      .from(user_folders)
-      .where(and(
-        eq(user_folders.user_id, user_id),
-        eq(user_folders.id, folder_id)
-      ))
-      .execute();
+    const result = await updateFolder(db, user_id, folder_id, { folder_name, is_private, comment });
 
-    if (existingFolder.length === 0) {
+    if (result === "folder_not_found") {
       return c.json({ error: "Folder not found" }, 404);
     }
 
-    // folder_nameが指定されている場合、重複チェック
-    if (folder_name && folder_name !== existingFolder[0].folder_name) {
-      const duplicateFolder = await db
-        .select()
-        .from(user_folders)
-        .where(and(
-          eq(user_folders.user_id, user_id),
-          eq(user_folders.folder_name, folder_name)
-        ))
-        .execute();
-
-      if (duplicateFolder.length > 0) {
-        return c.json({ error: "Folder name already exists" }, 409);
-      }
+    if (result === "name_conflict") {
+      return c.json({ error: "Folder name already exists" }, 409);
     }
-
-    const updateData: any = {
-      updated_at: sql`(cast (unixepoch () as int))`
-    };
-
-    if (folder_name !== undefined) updateData.folder_name = folder_name;
-    if (is_private !== undefined) updateData.is_private = is_private;
-    if (comment !== undefined) updateData.comment = comment;
-
-    await db
-      .update(user_folders)
-      .set(updateData)
-      .where(and(
-        eq(user_folders.user_id, user_id),
-        eq(user_folders.id, folder_id)
-      ))
-      .execute();
 
     return c.json({
       message: "Folder updated successfully",
@@ -428,42 +392,18 @@ v2Routes.put("/folders/:folder_id/items/:world_id", firebaseAuth(), async (c) =>
   const db = createDbWithRetry(c.env.DB, { user_folder_items });
 
   try {
-    const existingItem = await db
-      .select()
-      .from(user_folder_items)
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id),
-        eq(user_folder_items.world_id, world_id)
-      ))
-      .execute();
+    const item_id = await updateFolderItem(db, user_id, folder_id, world_id, { comment });
 
-    if (existingItem.length === 0) {
+    if (item_id === null) {
       return c.json({ error: "Item not found in folder" }, 404);
     }
-
-    const updateData: any = {
-      updated_at: sql`(cast (unixepoch () as int))`
-    };
-
-    if (comment !== undefined) updateData.comment = comment;
-
-    await db
-      .update(user_folder_items)
-      .set(updateData)
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id),
-        eq(user_folder_items.world_id, world_id)
-      ))
-      .execute();
 
     return c.json({
       message: "Item updated successfully",
       user_id: user_id,
       folder_id: formatFolderId(folder_id),
       world_id: world_id,
-      item_id: existingItem[0].id
+      item_id: item_id
     });
 
   } catch (error) {
@@ -487,28 +427,9 @@ v2Routes.delete("/folders/:folder_id/items/:world_id", firebaseAuth(), async (c)
   const db = createDbWithRetry(c.env.DB, { user_folder_items });
 
   try {
-    const itemExists = await db
-      .select()
-      .from(user_folder_items)
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id),
-        eq(user_folder_items.world_id, world_id)
-      ))
-      .execute();
-
-    if (itemExists.length === 0) {
+    if (!await deleteFolderItem(db, user_id, folder_id, world_id)) {
       return c.json({ error: "Item not found in folder" }, 404);
     }
-
-    await db
-      .delete(user_folder_items)
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id),
-        eq(user_folder_items.world_id, world_id)
-      ))
-      .execute();
 
     return c.json({
       message: "Item deleted from folder successfully",

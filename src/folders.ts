@@ -79,6 +79,37 @@ export async function createFolder(
   return { folder, created: result.meta.changes > 0 };
 }
 
+// 指定された項目だけを更新する
+export async function updateFolder(
+  db: any,
+  user_id: string,
+  folder_id: number,
+  input: { folder_name?: string; is_private?: number; comment?: string | null }
+): Promise<"updated" | "folder_not_found" | "name_conflict"> {
+  const folder = await findOwnedFolder(db, user_id, folder_id);
+  if (!folder) return "folder_not_found";
+
+  if (input.folder_name && input.folder_name !== folder.folder_name
+    && await findFolderByName(db, user_id, input.folder_name)) {
+    return "name_conflict";
+  }
+
+  const values: any = { updated_at: sql`(cast (unixepoch () as int))` };
+  if (input.folder_name !== undefined) values.folder_name = input.folder_name;
+  if (input.is_private !== undefined) values.is_private = input.is_private;
+  if (input.comment !== undefined) values.comment = input.comment;
+
+  await db
+    .update(user_folders)
+    .set(values)
+    .where(and(
+      eq(user_folders.user_id, user_id),
+      eq(user_folders.id, folder_id)
+    ))
+    .execute();
+  return "updated";
+}
+
 export async function listFolderItems(db: any, user_id: string, folder_id: number): Promise<any[]> {
   return db
     .select({
@@ -103,6 +134,22 @@ export async function listFolderItems(db: any, user_id: string, folder_id: numbe
     .execute();
 }
 
+const itemCondition = (user_id: string, folder_id: number, world_id: string) =>
+  and(
+    eq(user_folder_items.user_id, user_id),
+    eq(user_folder_items.folder_id, folder_id),
+    eq(user_folder_items.world_id, world_id)
+  );
+
+async function findItem(db: any, user_id: string, folder_id: number, world_id: string): Promise<any | null> {
+  const rows = await db
+    .select()
+    .from(user_folder_items)
+    .where(itemCondition(user_id, folder_id, world_id))
+    .execute();
+  return rows[0] ?? null;
+}
+
 export type AddFolderItemResult =
   | { status: "created" | "already_exists"; item_id: number }
   | { status: "folder_not_found" }
@@ -119,20 +166,7 @@ export async function addFolderItem(
     return { status: "folder_not_found" };
   }
 
-  const findItem = async () => {
-    const rows = await db
-      .select()
-      .from(user_folder_items)
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id),
-        eq(user_folder_items.world_id, input.world_id)
-      ))
-      .execute();
-    return rows[0] ?? null;
-  };
-
-  const existing = await findItem();
+  const existing = await findItem(db, user_id, folder_id, input.world_id);
   if (existing) return { status: "already_exists", item_id: existing.id };
 
   // ワールド情報の存在確認と必要に応じた更新
@@ -160,7 +194,45 @@ export async function addFolderItem(
     .onConflictDoNothing()
     .execute();
 
-  const item = await findItem();
+  const item = await findItem(db, user_id, folder_id, input.world_id);
   if (!item) throw new Error("Item was not found after insert");
   return { status: result.meta.changes > 0 ? "created" : "already_exists", item_id: item.id };
+}
+
+// 更新したアイテムのIDを返す。フォルダにない場合はnull
+export async function updateFolderItem(
+  db: any,
+  user_id: string,
+  folder_id: number,
+  world_id: string,
+  input: { comment?: string | null }
+): Promise<number | null> {
+  const item = await findItem(db, user_id, folder_id, world_id);
+  if (!item) return null;
+
+  const values: any = { updated_at: sql`(cast (unixepoch () as int))` };
+  if (input.comment !== undefined) values.comment = input.comment;
+
+  await db
+    .update(user_folder_items)
+    .set(values)
+    .where(itemCondition(user_id, folder_id, world_id))
+    .execute();
+  return item.id;
+}
+
+// フォルダにない場合はfalseを返す
+export async function deleteFolderItem(
+  db: any,
+  user_id: string,
+  folder_id: number,
+  world_id: string
+): Promise<boolean> {
+  if (!await findItem(db, user_id, folder_id, world_id)) return false;
+
+  await db
+    .delete(user_folder_items)
+    .where(itemCondition(user_id, folder_id, world_id))
+    .execute();
+  return true;
 }

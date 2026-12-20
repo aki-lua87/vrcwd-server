@@ -2,7 +2,16 @@ import { Context, Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { getAuthenticatedUser } from "../auth";
 import { createDbWithRetry } from "../db-utils";
-import { addFolderItem, createFolder, findOwnedFolder, listFolderItems, listFolders } from "../folders";
+import {
+  addFolderItem,
+  createFolder,
+  deleteFolderItem,
+  findOwnedFolder,
+  listFolderItems,
+  listFolders,
+  updateFolder,
+  updateFolderItem
+} from "../folders";
 import { user_folder_items, user_folder_orders, user_folders, worlds_master } from "../schema";
 import { formatFolderId, parseFolderId } from "../utils";
 import { isValidWorldId } from "../worlds";
@@ -17,6 +26,9 @@ const v3Routes = new Hono<{ Bindings: Bindings }>();
 
 const invalidRequest = (message: string) => new ApiError(400, "INVALID_REQUEST", message);
 const folderNotFound = () => new ApiError(404, "FOLDER_NOT_FOUND", "Folder not found");
+const itemNotFound = () => new ApiError(404, "ITEM_NOT_FOUND", "Item not found in folder");
+const folderNameConflict = () =>
+  new ApiError(409, "FOLDER_ALREADY_EXISTS", "A folder with the same name already exists");
 
 const openDb = (c: Context) =>
   createDbWithRetry(c.env.DB, { user_folders, user_folder_items, user_folder_orders, worlds_master });
@@ -43,13 +55,33 @@ function readFolderId(c: Context): number {
   return folder_id;
 }
 
+function readWorldId(c: Context): string {
+  const world_id = c.req.param("world_id");
+  if (!isValidWorldId(world_id)) throw invalidRequest("world_id is invalid");
+  return world_id;
+}
+
+function readIsPrivate(body: Record<string, unknown>): number | undefined {
+  const { is_private } = body;
+  if (is_private === undefined) return undefined;
+  if (typeof is_private !== "boolean") throw invalidRequest("is_private must be a boolean");
+  return is_private ? 1 : 0;
+}
+
 const toFolderResponse = (folder: any) => ({
   folder_id: formatFolderId(folder.id),
   folder_name: folder.folder_name,
   is_private: folder.is_private !== 0,
-  comment: folder.comment,
-  created_at: folder.created_at,
-  updated_at: folder.updated_at
+  comment: folder.comment
+});
+
+const toItemResponse = (item: any) => ({
+  world_id: item.world_id,
+  world_name: item.world_name,
+  world_description: item.world_description,
+  world_author_name: item.world_author_name,
+  world_thumbnail_image_url: item.world_thumbnail_image_url,
+  comment: item.comment
 });
 
 v3Routes.onError((error, c) => {
@@ -77,26 +109,50 @@ v3Routes.get("/folders", async (c) => {
 v3Routes.post("/folders", async (c) => {
   const { userId } = getAuthenticatedUser(c);
   const body = await readJsonObject(c);
-  const { folder_name, is_private } = body;
+  const { folder_name } = body;
+  const is_private = readIsPrivate(body) ?? 1; // 省略時は非公開
   const comment = readComment(body);
 
   if (typeof folder_name !== "string" || folder_name.trim() === "") {
     throw invalidRequest("folder_name is required");
   }
-  if (is_private !== undefined && typeof is_private !== "boolean") {
-    throw invalidRequest("is_private must be a boolean");
-  }
 
   const { folder, created } = await createFolder(openDb(c), userId, {
     folder_name: folder_name.trim(),
-    is_private: is_private === false ? 0 : 1, // 省略時は非公開
+    is_private,
     comment
   });
-  if (!created) {
-    throw new ApiError(409, "FOLDER_ALREADY_EXISTS", "A folder with the same name already exists");
-  }
+  if (!created) throw folderNameConflict();
 
   return c.json(toFolderResponse(folder), 201);
+});
+
+// フォルダの更新（指定された項目だけを変更する）
+v3Routes.put("/folders/:folder_id", async (c) => {
+  const { userId } = getAuthenticatedUser(c);
+  const folder_id = readFolderId(c);
+  const body = await readJsonObject(c);
+  const { folder_name } = body;
+  const is_private = readIsPrivate(body);
+  const comment = readComment(body);
+
+  if (folder_name !== undefined && (typeof folder_name !== "string" || folder_name.trim() === "")) {
+    throw invalidRequest("folder_name must be a non-empty string");
+  }
+  if (folder_name === undefined && is_private === undefined && comment === undefined) {
+    throw invalidRequest("Specify at least one of folder_name, is_private, comment");
+  }
+
+  const db = openDb(c);
+  const result = await updateFolder(db, userId, folder_id, {
+    folder_name: folder_name?.trim(),
+    is_private,
+    comment
+  });
+  if (result === "folder_not_found") throw folderNotFound();
+  if (result === "name_conflict") throw folderNameConflict();
+
+  return c.json(toFolderResponse(await findOwnedFolder(db, userId, folder_id)));
 });
 
 // フォルダ内アイテムの取得
@@ -107,28 +163,25 @@ v3Routes.get("/folders/:folder_id/items", async (c) => {
 
   if (!await findOwnedFolder(db, userId, folder_id)) throw folderNotFound();
 
-  return c.json({ items: await listFolderItems(db, userId, folder_id) });
+  const items = await listFolderItems(db, userId, folder_id);
+  return c.json({ items: items.map(toItemResponse) });
 });
 
-// フォルダ内アイテムの登録（登録済みの場合は200で既存のIDを返す）
+// フォルダ内アイテムの登録。追加日時は現在の日時になる（登録済みの場合は何も変更せず200を返す）
 v3Routes.post("/folders/:folder_id/items", async (c) => {
   const { userId } = getAuthenticatedUser(c);
   const folder_id = readFolderId(c);
   const body = await readJsonObject(c);
-  const { world_id, addition_at } = body;
+  const { world_id } = body;
   const comment = readComment(body);
 
   if (!isValidWorldId(world_id)) {
     throw invalidRequest("world_id is missing or invalid");
   }
-  if (addition_at !== undefined && (!Number.isInteger(addition_at) || (addition_at as number) < 0)) {
-    throw invalidRequest("addition_at must be a Unix timestamp in seconds");
-  }
 
   const result = await addFolderItem(openDb(c), c.executionCtx, userId, folder_id, {
     world_id,
-    comment,
-    addition_at: addition_at as number | undefined
+    comment
   });
 
   if (result.status === "folder_not_found") throw folderNotFound();
@@ -138,11 +191,38 @@ v3Routes.post("/folders/:folder_id/items", async (c) => {
 
   const created = result.status === "created";
   return c.json({
-    item_id: result.item_id,
     folder_id: formatFolderId(folder_id),
     world_id,
     created
   }, created ? 201 : 200);
+});
+
+// フォルダ内アイテムのコメントの更新
+v3Routes.put("/folders/:folder_id/items/:world_id", async (c) => {
+  const { userId } = getAuthenticatedUser(c);
+  const folder_id = readFolderId(c);
+  const world_id = readWorldId(c);
+  const comment = readComment(await readJsonObject(c));
+  if (comment === undefined) throw invalidRequest("comment is required");
+
+  const db = openDb(c);
+  if (!await findOwnedFolder(db, userId, folder_id)) throw folderNotFound();
+  if (await updateFolderItem(db, userId, folder_id, world_id, { comment }) === null) throw itemNotFound();
+
+  return c.json({ folder_id: formatFolderId(folder_id), world_id, comment });
+});
+
+// フォルダからアイテムを削除
+v3Routes.delete("/folders/:folder_id/items/:world_id", async (c) => {
+  const { userId } = getAuthenticatedUser(c);
+  const folder_id = readFolderId(c);
+  const world_id = readWorldId(c);
+
+  const db = openDb(c);
+  if (!await findOwnedFolder(db, userId, folder_id)) throw folderNotFound();
+  if (!await deleteFolderItem(db, userId, folder_id, world_id)) throw itemNotFound();
+
+  return c.body(null, 204);
 });
 
 v3Routes.all("*", () => {

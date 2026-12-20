@@ -4,6 +4,7 @@ export type ErrorCode =
   | "NOT_FOUND"
   | "FOLDER_NOT_FOUND"
   | "FOLDER_ALREADY_EXISTS"
+  | "ITEM_NOT_FOUND"
   | "WORLD_NOT_FOUND"
   | "INTERNAL_ERROR";
 
