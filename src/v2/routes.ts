@@ -2,137 +2,16 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { drizzle } from "drizzle-orm/d1";
 import { worlds_master, user_folders, user_folder_items, api_keys, users, user_folder_favorites, user_folder_orders } from "../schema";
-import { and, eq, sql, asc, desc } from "drizzle-orm";
+import { and, eq, or, sql, asc, desc } from "drizzle-orm";
 import { firebaseAuth, getAuthenticatedUser } from "../auth";
 import { createDbWithRetry, withRetry } from "../db-utils";
-import { decodeHtmlEntities } from "../utils";
+import { formatFolderId, parseFolderId } from "../utils";
+import { ensureWorldInfoUpdated, fetchVRChatWorldInfo } from "../worlds";
+import { addFolderItem, createFolder, findOwnedFolder, listFolderItems, listFolders } from "../folders";
 
 type Bindings = {
   DB: D1Database;
 };
-
-async function fetchVRChatWorldInfo(worldId: string): Promise<{
-  world_name: string;
-  world_description: string;
-  world_author_name: string;
-  world_thumbnail_image_url: string;
-} | null> {
-  try {
-    const response = await fetch(`https://vrchat.com/home/world/${worldId}/info`, {
-      headers: {
-        'User-Agent': 'Client'
-      }
-    });
-
-    if (!response.ok) {
-      console.error(`Failed to fetch world info for ${worldId}: ${response.status} ${response.statusText}`);
-      return null;
-    }
-
-    const html = await response.text();
-
-    const worldNameMatch = html.match(/<meta name="twitter:title" content="([^"]+) by ([^"]+)"/);
-    const descriptionMatch = html.match(/<meta name="twitter:description" content="([^"]+)"/);
-    const imageMatch = html.match(/<meta name="twitter:image"\s+content="([^"]+)"/);
-
-    if (!worldNameMatch || !imageMatch) {
-      console.error("Failed to parse world information from HTML");
-      return null;
-    }
-
-    const worldDescription = descriptionMatch ? descriptionMatch[1] : '';
-
-    return {
-      world_name: decodeHtmlEntities(worldNameMatch[1]),
-      world_description: decodeHtmlEntities(worldDescription),
-      world_author_name: decodeHtmlEntities(worldNameMatch[2]),
-      world_thumbnail_image_url: imageMatch[1]
-    };
-  } catch (error) {
-    return null;
-  }
-}
-
-// ワールド情報が30日以上古いかチェックし、必要に応じて更新する関数
-async function ensureWorldInfoUpdated(db: any, world_id: string): Promise<void> {
-  try {
-    const THIRTY_DAYS_IN_SECONDS = 30 * 24 * 60 * 60; // 30日を秒で表現
-    const currentTimestamp = Math.floor(Date.now() / 1000);
-
-    const existingWorld = await db
-      .select()
-      .from(worlds_master)
-      .where(eq(worlds_master.world_id, world_id))
-      .execute();
-
-    if (existingWorld.length > 0) {
-      const world = existingWorld[0];
-      const updatedAt = world.updated_at || world.created_at; // updated_atがnullの場合はcreated_atを使用
-
-      // 30日以上古い場合のみ更新
-      if (currentTimestamp - updatedAt >= THIRTY_DAYS_IN_SECONDS) {
-        console.log(`World ${world_id} is older than 30 days, attempting to update...`);
-
-        const worldInfo = await fetchVRChatWorldInfo(world_id);
-
-        if (worldInfo) {
-          await db
-            .update(worlds_master)
-            .set({
-              world_name: worldInfo.world_name,
-              world_description: worldInfo.world_description,
-              world_author_name: worldInfo.world_author_name,
-              world_thumbnail_image_url: worldInfo.world_thumbnail_image_url,
-              updated_at: sql`(cast (unixepoch () as int))`
-            })
-            .where(eq(worlds_master.world_id, world_id))
-            .execute();
-
-          console.log(`Successfully updated world info for ${world_id}`);
-        } else {
-          console.warn(`Failed to fetch updated world info for ${world_id}, skipping update`);
-        }
-      }
-    } else {
-      // ワールドが存在しない場合は新規作成
-      const worldInfo = await fetchVRChatWorldInfo(world_id);
-
-      if (worldInfo) {
-        await db
-          .insert(worlds_master)
-          .values({
-            world_id: world_id,
-            world_name: worldInfo.world_name,
-            world_description: worldInfo.world_description,
-            world_author_name: worldInfo.world_author_name,
-            world_thumbnail_image_url: worldInfo.world_thumbnail_image_url
-          })
-          .execute();
-
-        console.log(`Successfully created new world info for ${world_id}`);
-      } else {
-        throw new Error(`Could not fetch world information for ${world_id}`);
-      }
-    }
-  } catch (error) {
-    console.error(`Error in ensureWorldInfoUpdated for ${world_id}:`, error);
-    throw error;
-  }
-}
-
-// folder_idを0埋め8桁の文字列から数値に変換するヘルパー関数
-function parseFolderId(folderIdParam: string): number | null {
-  // 8桁の数字かチェック
-  if (!/^\d{8}$/.test(folderIdParam)) {
-    return null;
-  }
-  return parseInt(folderIdParam, 10);
-}
-
-// 数値のfolder_idを0埋め8桁の文字列に変換するヘルパー関数
-function formatFolderId(folderId: number): string {
-  return folderId.toString().padStart(8, '0');
-}
 
 const v2Routes = new Hono<{ Bindings: Bindings }>();
 
@@ -185,7 +64,7 @@ v2Routes.post("/worlds", async (c) => {
 
     if (existingWorld.length > 0) {
       // 既存のワールドがある場合、30日以上古いかチェックして更新
-      await ensureWorldInfoUpdated(db, world_id);
+      await ensureWorldInfoUpdated(db, world_id, c.executionCtx);
       return c.json({
         message: "World already exists and has been updated if necessary",
         world_id: world_id
@@ -193,7 +72,7 @@ v2Routes.post("/worlds", async (c) => {
     }
 
     // 新しいワールドの場合
-    await ensureWorldInfoUpdated(db, world_id);
+    await ensureWorldInfoUpdated(db, world_id, c.executionCtx);
 
     return c.json({
       message: "World added successfully",
@@ -214,42 +93,7 @@ v2Routes.get("/folders", firebaseAuth(), async (c) => {
   const db = createDbWithRetry(c.env.DB, { user_folders, user_folder_orders });
 
   try {
-    // フォルダ情報と順序情報を結合して取得
-    const folders = await db
-      .select({
-        id: user_folders.id,
-        folder_name: user_folders.folder_name,
-        is_private: user_folders.is_private,
-        comment: user_folders.comment,
-        created_at: user_folders.created_at,
-        updated_at: user_folders.updated_at,
-        display_order: user_folder_orders.display_order
-      })
-      .from(user_folders)
-      .leftJoin(user_folder_orders, and(
-        eq(user_folders.id, user_folder_orders.folder_id),
-        eq(user_folder_orders.user_id, user_id)
-      ))
-      .where(eq(user_folders.user_id, user_id))
-      .orderBy(
-        // display_orderがnullの場合は末尾に、それ以外は昇順
-        sql`CASE WHEN ${user_folder_orders.display_order} IS NULL THEN 1 ELSE 0 END`,
-        asc(user_folder_orders.display_order),
-        asc(user_folders.created_at)
-      )
-      .execute();
-
-    // display_orderフィールドをレスポンスから除外
-    const result = folders.map((folder: any) => ({
-      id: folder.id,
-      folder_name: folder.folder_name,
-      is_private: folder.is_private,
-      comment: folder.comment,
-      created_at: folder.created_at,
-      updated_at: folder.updated_at
-    }));
-
-    return c.json(result);
+    return c.json(await listFolders(db, user_id));
 
   } catch (error) {
     console.error("Error fetching folders:", error);
@@ -270,42 +114,14 @@ v2Routes.post("/folders", firebaseAuth(), async (c) => {
   const db = createDbWithRetry(c.env.DB, { user_folders });
 
   try {
-    const existingFolder = await db
-      .select()
-      .from(user_folders)
-      .where(and(
-        eq(user_folders.user_id, user_id),
-        eq(user_folders.folder_name, folder_name)
-      ))
-      .execute();
-
-    if (existingFolder.length > 0) {
-      return c.json({
-        message: "Folder already exists",
-        user_id: user_id,
-        folder_name: folder_name,
-        folder_id: formatFolderId(existingFolder[0].id)
-      }, 200);
-    }
-
-    const result = await db
-      .insert(user_folders)
-      .values({
-        user_id: user_id,
-        folder_name: folder_name,
-        is_private: is_private ?? 1,
-        comment: comment
-      })
-      .execute();
-
-    const newFolderId = result.meta.last_row_id;
+    const { folder, created } = await createFolder(db, user_id, { folder_name, is_private, comment });
 
     return c.json({
-      message: "Folder created successfully",
+      message: created ? "Folder created successfully" : "Folder already exists",
       user_id: user_id,
       folder_name: folder_name,
-      folder_id: formatFolderId(newFolderId)
-    }, 201);
+      folder_id: formatFolderId(folder.id)
+    }, created ? 201 : 200);
 
   } catch (error) {
     console.error("Error creating folder:", error);
@@ -337,79 +153,27 @@ v2Routes.post("/folders/:folder_id/items", firebaseAuth(), async (c) => {
   const db = createDbWithRetry(c.env.DB, { user_folders, user_folder_items, worlds_master });
 
   try {
-    const folderExists = await db
-      .select()
-      .from(user_folders)
-      .where(and(
-        eq(user_folders.user_id, user_id),
-        eq(user_folders.id, folder_id)
-      ))
-      .execute();
+    const result = await addFolderItem(db, c.executionCtx, user_id, folder_id, { world_id, comment, addition_at });
 
-    if (folderExists.length === 0) {
+    if (result.status === "folder_not_found") {
       return c.json({ error: "Folder not found" }, 404);
     }
 
-    const existingItem = await db
-      .select()
-      .from(user_folder_items)
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id),
-        eq(user_folder_items.world_id, world_id)
-      ))
-      .execute();
-
-    if (existingItem.length > 0) {
-      return c.json({
-        message: "Item already exists in folder",
-        user_id: user_id,
-        folder_id: formatFolderId(folder_id),
-        world_id: world_id,
-        item_id: existingItem[0].id
-      }, 200);
-    }
-
-    // ワールド情報の存在確認と必要に応じた更新
-    try {
-      await ensureWorldInfoUpdated(db, world_id);
-    } catch (error) {
+    if (result.status === "world_not_found") {
       return c.json({
         error: "World not found or could not fetch world information",
         world_id: world_id
       }, 404);
     }
 
-    const insertValues: any = {
-      user_id: user_id,
-      folder_id: folder_id,
-      world_id: world_id,
-      comment: comment
-    };
-
-    if (addition_at !== undefined) {
-      console.log(`Setting addition_at: ${addition_at} (type: ${typeof addition_at})`);
-      // UnixタイムスタンプをDateオブジェクトに変換
-      insertValues.addition_at = new Date(addition_at * 1000);
-      console.log(`Converted to Date: ${insertValues.addition_at}`);
-    }
-
-    console.log('Insert values:', insertValues);
-
-    const itemResult = await db
-      .insert(user_folder_items)
-      .values(insertValues)
-      .execute();
-
-    const newItemId = itemResult.meta.last_row_id;
-
+    const created = result.status === "created";
     return c.json({
-      message: "Item added to folder successfully",
+      message: created ? "Item added to folder successfully" : "Item already exists in folder",
       user_id: user_id,
       folder_id: formatFolderId(folder_id),
       world_id: world_id,
-      item_id: newItemId
-    }, 201);
+      item_id: result.item_id
+    }, created ? 201 : 200);
 
   } catch (error) {
     console.error("Error adding item to folder:", {
@@ -444,29 +208,7 @@ v2Routes.get("/folders/:folder_id/items", firebaseAuth(), async (c) => {
   const db = createDbWithRetry(c.env.DB, { user_folder_items, worlds_master });
 
   try {
-    const items = await db
-      .select({
-        id: user_folder_items.id,
-        world_id: user_folder_items.world_id,
-        world_name: worlds_master.world_name,
-        world_description: worlds_master.world_description,
-        world_author_name: worlds_master.world_author_name,
-        world_thumbnail_image_url: worlds_master.world_thumbnail_image_url,
-        comment: user_folder_items.comment,
-        addition_at: user_folder_items.addition_at,
-        created_at: user_folder_items.created_at,
-        updated_at: user_folder_items.updated_at
-      })
-      .from(user_folder_items)
-      .leftJoin(worlds_master, eq(user_folder_items.world_id, worlds_master.world_id))
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id)
-      ))
-      .orderBy(user_folder_items.addition_at)
-      .execute();
-
-    return c.json(items);
+    return c.json(await listFolderItems(db, user_id, folder_id));
 
   } catch (error) {
     console.error("Error fetching folder items:", error);
@@ -912,48 +654,18 @@ v2Routes.get("/users/:user_id/folders/:folder_id/items", async (c) => {
 
   try {
     // フォルダの存在確認とプライベート設定チェック
-    const folder = await db
-      .select()
-      .from(user_folders)
-      .where(and(
-        eq(user_folders.user_id, user_id),
-        eq(user_folders.id, folder_id)
-      ))
-      .execute();
+    const folder = await findOwnedFolder(db, user_id, folder_id);
 
-    if (folder.length === 0) {
+    if (!folder) {
       return c.json({ error: "Folder not found" }, 404);
     }
 
     // プライベートフォルダの場合は403エラー
-    if (folder[0].is_private === 1) {
+    if (folder.is_private === 1) {
       return c.json({ error: "Folder is private" }, 403);
     }
 
-    // フォルダ内アイテム取得
-    const items = await db
-      .select({
-        id: user_folder_items.id,
-        world_id: user_folder_items.world_id,
-        world_name: worlds_master.world_name,
-        world_description: worlds_master.world_description,
-        world_author_name: worlds_master.world_author_name,
-        world_thumbnail_image_url: worlds_master.world_thumbnail_image_url,
-        comment: user_folder_items.comment,
-        addition_at: user_folder_items.addition_at,
-        created_at: user_folder_items.created_at,
-        updated_at: user_folder_items.updated_at
-      })
-      .from(user_folder_items)
-      .leftJoin(worlds_master, eq(user_folder_items.world_id, worlds_master.world_id))
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id)
-      ))
-      .orderBy(user_folder_items.addition_at)
-      .execute();
-
-    return c.json(items);
+    return c.json(await listFolderItems(db, user_id, folder_id));
 
   } catch (error) {
     console.error("Error fetching folder items (public):", error);
@@ -1004,82 +716,27 @@ v2Routes.post("/users/:user_id/folders/:folder_id/items", async (c) => {
       return c.json({ error: "Invalid API key" }, 401);
     }
 
-    // フォルダの存在確認
-    const folderExists = await db
-      .select()
-      .from(user_folders)
-      .where(and(
-        eq(user_folders.user_id, user_id),
-        eq(user_folders.id, folder_id)
-      ))
-      .execute();
+    const result = await addFolderItem(db, c.executionCtx, user_id, folder_id, { world_id, comment, addition_at });
 
-    if (folderExists.length === 0) {
+    if (result.status === "folder_not_found") {
       return c.json({ error: "Folder not found" }, 404);
     }
 
-    // 既存アイテムの確認
-    const existingItem = await db
-      .select()
-      .from(user_folder_items)
-      .where(and(
-        eq(user_folder_items.user_id, user_id),
-        eq(user_folder_items.folder_id, folder_id),
-        eq(user_folder_items.world_id, world_id)
-      ))
-      .execute();
-
-    if (existingItem.length > 0) {
-      return c.json({
-        message: "Item already exists in folder",
-        user_id: user_id,
-        folder_id: formatFolderId(folder_id),
-        world_id: world_id,
-        item_id: existingItem[0].id
-      }, 200);
-    }
-
-    // ワールド情報の存在確認と必要に応じた更新
-    try {
-      await ensureWorldInfoUpdated(db, world_id);
-    } catch (error) {
+    if (result.status === "world_not_found") {
       return c.json({
         error: "World not found or could not fetch world information",
         world_id: world_id
       }, 404);
     }
 
-    // アイテム追加
-    const insertValues: any = {
-      user_id: user_id,
-      folder_id: folder_id,
-      world_id: world_id,
-      comment: comment
-    };
-
-    if (addition_at !== undefined) {
-      console.log(`Setting addition_at (API key): ${addition_at} (type: ${typeof addition_at})`);
-      // UnixタイムスタンプをDateオブジェクトに変換
-      insertValues.addition_at = new Date(addition_at * 1000);
-      console.log(`Converted to Date (API key): ${insertValues.addition_at}`);
-    }
-
-    console.log('Insert values (API key):', insertValues);
-
-    const itemResult = await db
-      .insert(user_folder_items)
-      .values(insertValues)
-      .execute();
-
-    const newItemId = itemResult.meta.last_row_id;
-
+    const created = result.status === "created";
     return c.json({
-      message: "Item added to folder successfully",
+      message: created ? "Item added to folder successfully" : "Item already exists in folder",
       user_id: user_id,
       folder_id: formatFolderId(folder_id),
       world_id: world_id,
-      item_id: newItemId
-    }, 201);
+      item_id: result.item_id
+    }, created ? 201 : 200);
 
   } catch (error) {
     console.error("Error adding item to folder (API key auth):", {
@@ -1313,11 +970,14 @@ v2Routes.post("/favorites", firebaseAuth(), async (c) => {
   const db = createDbWithRetry(c.env.DB, { user_folder_favorites, user_folders });
 
   try {
-    // フォルダが存在するかチェック
+    // フォルダが存在し、閲覧できる（公開または自分の）フォルダかチェック
     const folder = await db
       .select()
       .from(user_folders)
-      .where(eq(user_folders.id, folder_id))
+      .where(and(
+        eq(user_folders.id, folder_id),
+        or(eq(user_folders.is_private, 0), eq(user_folders.user_id, user_id))
+      ))
       .execute();
 
     if (folder.length === 0) {
@@ -1404,7 +1064,11 @@ v2Routes.get("/favorites", firebaseAuth(), async (c) => {
       .from(user_folder_favorites)
       .leftJoin(user_folders, eq(user_folder_favorites.folder_id, user_folders.id))
       .leftJoin(users, eq(user_folders.user_id, users.user_id))
-      .where(eq(user_folder_favorites.user_id, user_id))
+      .where(and(
+        eq(user_folder_favorites.user_id, user_id),
+        // 登録後に非公開になった他人のフォルダは返さない
+        or(eq(user_folders.is_private, 0), eq(user_folders.user_id, user_id))
+      ))
       .execute();
 
     // フォルダが存在しない場合は除外

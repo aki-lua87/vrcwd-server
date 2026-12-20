@@ -138,7 +138,11 @@ export const api_keys = sqliteTable(
         created_at: integer("created_at", { mode: 'timestamp' }).default(sql`(cast (unixepoch () as int))`),
         updated_at: integer("updated_at", { mode: 'timestamp' }).default(sql`(cast (unixepoch () as int))`),
     }, (table) => {
-        return { api_key_index: unique("unique_api_keys").on(table.user_id, table.api_key) }
+        return {
+            api_key_index: unique("unique_api_keys").on(table.user_id, table.api_key),
+            // APIキーだけでユーザを特定するためのインデックス（v3）
+            api_key_lookup_index: uniqueIndex("unique_api_keys_api_key").on(table.api_key),
+        }
     }
 );
 

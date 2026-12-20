@@ -29,3 +29,17 @@ export function decodeHtmlEntities(text: string): string {
     return entity;
   });
 }
+
+// folder_idを0埋め8桁の文字列から数値に変換するヘルパー関数
+export function parseFolderId(folderIdParam: string): number | null {
+  // 8桁の数字かチェック
+  if (!/^\d{8}$/.test(folderIdParam)) {
+    return null;
+  }
+  return parseInt(folderIdParam, 10);
+}
+
+// 数値のfolder_idを0埋め8桁の文字列に変換するヘルパー関数
+export function formatFolderId(folderId: number): string {
+  return folderId.toString().padStart(8, '0');
+}
