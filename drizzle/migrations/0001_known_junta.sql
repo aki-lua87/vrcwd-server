@@ -1,0 +1,1 @@
+ALTER TABLE world_histories ADD `is_deleted` integer DEFAULT 0;
